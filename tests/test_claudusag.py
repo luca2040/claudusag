@@ -60,12 +60,15 @@ class Limits(unittest.TestCase):
         app.URL = f"http://127.0.0.1:{server.server_port}/"
         Server.code, Server.headers_out, Server.body, Server.hits = 200, {}, answer(), 0
 
-    def sign_in(self, lasts=3600):
-        auth = {"accessToken": "t", "accountUuid": "a", "expiresAt": (time.time() + lasts) * 1000}
+    def sign_in(self, lasts=3600, account="a", token="t"):
+        auth = {"accessToken": token, "accountUuid": account}
+        auth["expiresAt"] = (time.time() + lasts) * 1000
         (app.CONFIG / ".credentials.json").write_text(json.dumps({"claudeAiOauth": auth}))
 
     def ask(self, source, manual=False):
-        source.refresh(manual)
+        if manual:
+            source.press()
+        source.refresh()
         while source.fetching:
             time.sleep(0.01)
         source.scan()
@@ -75,6 +78,7 @@ class Limits(unittest.TestCase):
         for _ in range(5):
             self.ask(source)
             self.ask(source, manual=True)  # too soon after the first one
+        self.assertIn("Refreshing in", app.status(source, time.time())[0])
         self.assertEqual(Server.hits, 1)
         self.assertEqual(source.state["usage"]["five_hour"]["pct"], 42)
 
@@ -100,7 +104,8 @@ class Limits(unittest.TestCase):
         self.ask(source)
         Server.code, waits = 500, []
         for _ in range(7):
-            source.due = 0
+            source.state["retry_at"] = 0  # the wait is over
+            self.later(source, 5000)
             self.ask(source)
             waits.append(round(source.state["retry_at"] - time.time()))
         for got, want in zip(waits, [60, 120, 240, 480, 960, 1800, 1800]):
@@ -121,9 +126,11 @@ class Limits(unittest.TestCase):
     def test_bad_answer_is_an_error(self):
         for body in ({}, [], {"five_hour": None}):
             Server.body = body
+            app.CACHE.joinpath("usage.json").unlink(missing_ok=True)
+            Server.hits = 0
             source = app.Source()
-            source.due = 0
             self.ask(source)
+            self.assertEqual(Server.hits, 1)
             self.assertIn("Unexpected", source.state["error"])
 
     def test_claude_code_reading_is_used(self):
@@ -187,6 +194,97 @@ class Limits(unittest.TestCase):
                 self.assertTrue(line.startswith(style.fg + style.bg))
                 for reset in ("\x1b[0m", "\x1b[39", "\x1b[49"):
                     self.assertNotIn(reset, line)
+
+    def later(self, source, seconds):
+        """Pretend that the last check was that long ago."""
+        for key in ("fetched_at", "tried_at"):
+            if key in source.state:
+                source.state[key] -= seconds
+        app.CACHE.joinpath("usage.json").write_text(json.dumps(source.state))
+        source.scan()
+
+    def test_r_refreshes_right_away(self):
+        source = app.Source()
+        self.ask(source)
+        self.later(source, 10)
+        Server.body = answer(55)
+        self.ask(source)
+        self.assertEqual(Server.hits, 1)  # not due by itself yet
+        self.ask(source, manual=True)
+        self.assertEqual(Server.hits, 2)
+        self.assertEqual(source.state["usage"]["five_hour"]["pct"], 55)
+        self.assertTrue(app.status(source, time.time())[0].startswith("Updated 0s ago"))
+
+    def test_early_r_is_kept_for_later(self):
+        with mock.patch.object(app, "MANUAL_GAP", 0.5):
+            source = app.Source()
+            self.ask(source)
+            self.ask(source, manual=True)
+            self.assertEqual(Server.hits, 1)
+            time.sleep(0.6)
+            for _ in range(3):
+                self.ask(source)  # no second press, and only one request
+        self.assertEqual(Server.hits, 2)
+
+    def test_r_skips_the_wait_after_an_error(self):
+        source = app.Source()
+        Server.code = 500
+        self.ask(source)
+        self.later(source, 10)
+        Server.code = 200
+        self.ask(source, manual=True)
+        self.assertNotIn("error", source.state)
+        self.assertEqual(Server.hits, 2)
+
+    def test_signing_in_while_open(self):
+        """With a saved reading, old or recent, that belongs to the account."""
+        file = app.CONFIG / ".credentials.json"
+        for age, manual, hits in ((10, False, 1), (10, True, 2), (5000, False, 2), (5000, True, 2)):
+            with self.subTest(age=age, manual=manual):
+                self.sign_in()
+                app.CACHE.mkdir(exist_ok=True)
+                app.CACHE.joinpath("usage.json").unlink(missing_ok=True)
+                Server.hits = 0
+                first = app.Source()
+                self.ask(first)
+                self.later(first, age)
+                file.unlink()
+                source = app.Source()
+                self.ask(source, manual=True)
+                self.assertIn("Checked again · Not signed in", app.status(source, time.time())[0])
+                self.sign_in()
+                source.scan()
+                self.ask(source, manual)
+                self.assertIsNone(source.problem)
+                self.assertIn("usage", source.state)
+                self.assertEqual(Server.hits, hits)
+
+    def test_refused_then_renewed(self):
+        for manual in (False, True):
+            with self.subTest(manual=manual):
+                app.CACHE.mkdir(exist_ok=True)
+                app.CACHE.joinpath("usage.json").unlink(missing_ok=True)
+                Server.code = 401
+                source = app.Source()
+                self.ask(source)
+                self.later(source, 10)
+                self.assertIn("refused", source.state["error"])
+                Server.code = 200
+                self.sign_in(token="new" + str(manual))
+                source.scan()
+                self.ask(source, manual)
+                self.assertNotIn("error", source.state)
+                self.assertIn("usage", source.state)
+
+    def test_other_account_signs_in(self):
+        source = app.Source()
+        self.ask(source)
+        self.sign_in(account="b", token="b")
+        source.scan()
+        self.assertNotIn("usage", source.state)
+        self.ask(source)
+        self.assertEqual(source.state["account"], "b")
+        self.assertEqual(Server.hits, 2)
 
     def test_macos_keychain(self):
         tool = self.root / "security"

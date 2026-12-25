@@ -32,7 +32,7 @@ URL = "https://api.anthropic.com/api/oauth/usage"
 # --- How often the server is asked (seconds) --------------------------------
 ACTIVE_EVERY = 60  # Claude Code has written to a transcript since the last check
 IDLE_EVERY = 900  # nothing happened here (usage elsewhere can still move it)
-MANUAL_GAP = 20  # the r key can't ask more often than this
+MANUAL_GAP = 5  # r pressed sooner than this waits for it
 AFTER_RESET = 5  # a window rolled over: check shortly after
 BACKOFF_FIRST, BACKOFF_MAX = 60, 1800  # after errors, doubling
 LOCAL_SCAN = 5  # looking at local files only, never the network
@@ -136,9 +136,10 @@ def next_check(state, activity):
 
 
 class Problem(Exception):
-    def __init__(self, message, retry_after=0):
+    def __init__(self, message, retry_after=0, slow_down=False):
         super().__init__(message)
         self.retry_after = retry_after
+        self.slow_down = slow_down
 
 
 def certificates():
@@ -167,7 +168,7 @@ def fetch(token):
             raise Problem("Sign-in was refused, open Claude Code to renew it")
         if error.code == 429:
             wait = error.headers.get("Retry-After") or ""
-            raise Problem("Server asked to slow down", int(wait) if wait.isdigit() else 0)
+            raise Problem("Server asked to slow down", int(wait) if wait.isdigit() else 0, True)
         raise Problem(f"Server error {error.code}")
     except (OSError, urllib.error.URLError):
         raise Problem("Can't reach the server")
@@ -188,6 +189,9 @@ class Source:
         self.seen = {}
         self.auth = {}
         self.keychain_at = -math.inf
+        self.wanted = False  # r was pressed and its answer isn't here yet
+        self.pressed_at = -math.inf
+        self.hold = 0.0  # another copy is asking: look again after this
         self.scan()
 
     def changed(self, path):
@@ -198,7 +202,7 @@ class Source:
         return True
 
     def read_auth(self):
-        file = CONFIG / ".credentials.json"
+        file, old = CONFIG / ".credentials.json", self.auth
         if sys.platform == "darwin":
             if time.monotonic() - self.keychain_at < KEYCHAIN_EVERY:
                 return
@@ -206,6 +210,14 @@ class Source:
             self.auth = keychain_auth() or read_json(file).get("claudeAiOauth") or {}
         elif self.changed(file):
             self.auth = read_json(file).get("claudeAiOauth") or {}
+        if self.auth.get("accountUuid") != old.get("accountUuid"):
+            # Readings on disk that were not for the old account may be for this one.
+            self.state = {}
+            self.seen.pop(self.file, None)
+            self.seen.pop(CLAUDE_JSON, None)
+        elif self.auth.get("accessToken") != old.get("accessToken"):
+            # A renewed sign-in: errors of the old one no longer matter.
+            self.state = {k: v for k, v in self.state.items() if k not in ("error", "fails", "retry_at")}
 
     def scan(self):
         """Pick up news from local files. Never touches the network."""
@@ -236,15 +248,29 @@ class Source:
         else:
             self.problem = None
 
-    def refresh(self, manual=False):
+    def press(self):
+        """The r key: read everything again, and ask as soon as that is allowed."""
+        self.wanted = True
+        self.pressed_at = time.monotonic()
+        self.seen.pop(CONFIG / ".credentials.json", None)
+        self.keychain_at = -math.inf
+        self.scan()
+        if self.problem:
+            self.wanted = False  # signing in again starts a check by itself
+
+    def allowed_at(self):
+        """When the server may be asked. r skips the waiting, except the server's own."""
+        state = self.state
+        if self.wanted:
+            return max(state.get("tried_at", 0) + MANUAL_GAP, state.get("slow_until", 0))
+        return max(next_check(state, last_activity()), state.get("slow_until", 0))
+
+    def refresh(self):
         """Ask the server in the background, if that is allowed now."""
         now = time.time()
-        allowed = self.due
-        if manual:
-            allowed = max(
-                self.state.get("fetched_at", 0) + MANUAL_GAP, self.state.get("retry_at", 0)
-            )
-        if self.fetching or self.problem or now < allowed:
+        if self.fetching or self.problem or now < self.hold:
+            return
+        if now < (self.allowed_at() if self.wanted else self.due):
             return
         self.fetching = True
         threading.Thread(target=self.work, daemon=True).start()
@@ -256,18 +282,24 @@ class Source:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    return  # another copy is asking; its answer arrives via the cache
+                    self.hold = time.time() + 1
+                    return
+                # Another copy may have asked in the meantime: take its answer.
                 shared = read_json(self.file)
                 if shared.get("account") == self.auth.get("accountUuid") and (
                     max(shared.get("fetched_at", 0), shared.get("tried_at", 0))
                     > max(self.state.get("fetched_at", 0), self.state.get("tried_at", 0))
                 ):
-                    return  # another copy has just asked
-                self.ask()
+                    self.state = shared
+                if time.time() >= self.allowed_at():
+                    self.ask()
+                    self.wanted = False
         except OSError as error:
+            self.wanted = False
             self.state = {
                 **self.state,
                 "error": f"Can't write the cache ({error.strerror})",
+                "tried_at": time.time(),
                 "retry_at": time.time() + BACKOFF_MAX,
             }
         finally:
@@ -280,16 +312,15 @@ class Source:
         try:
             state["usage"] = fetch(self.auth["accessToken"])
             state["fetched_at"] = time.time()
-            for key in ("error", "fails", "retry_at"):
+            for key in ("error", "fails", "retry_at", "slow_until"):
                 state.pop(key, None)
         except Problem as problem:
             fails = state.get("fails", 0)
             wait = min(BACKOFF_FIRST * 2 ** min(fails, 10), BACKOFF_MAX)
-            state.update(
-                error=str(problem),
-                fails=fails + 1,
-                retry_at=time.time() + max(wait, problem.retry_after),
-            )
+            retry_at = time.time() + max(wait, problem.retry_after)
+            state.update(error=str(problem), fails=fails + 1, retry_at=retry_at)
+            if problem.slow_down:
+                state["slow_until"] = retry_at  # even r has to respect this one
         self.state = state
         temp = self.file.with_suffix(".tmp")
         temp.write_text(json.dumps(state))
@@ -400,9 +431,13 @@ def status(source, now):
     """(text, is it a problem)"""
     state = source.state
     if source.problem:
-        return source.problem, True
+        # Show that r did look again, even when nothing has changed.
+        again = time.monotonic() - source.pressed_at < 2
+        return ("Checked again · " if again else "") + source.problem, True
     if source.fetching:
         return "Checking…", False
+    if source.wanted and not state.get("error"):
+        return f"Refreshing in {math.ceil(max(0, source.allowed_at() - now))}s", False
     if state.get("error"):
         return f"{state['error']} · retry in {duration(source.due - now)}", True
     if not state.get("usage"):
@@ -637,15 +672,20 @@ def run(compact, theme):
                 scanned = -math.inf  # re-read the cache and work out the next check
             if fd in ready:
                 keys = os.read(fd, 256)
-                if not keys or keys in (b"q", b"Q", b"\x04"):
+                if not keys:
                     return
-                if keys in (b"r", b"R"):
-                    source.refresh(manual=True)
-                elif keys in (b"c", b"C"):
-                    compact = not compact
-                elif keys in (b"t", b"T"):
-                    light = not light
-                    style = restyle()
+                if keys.startswith(b"\x1b"):
+                    continue  # arrows and the like
+                for key in keys.decode("latin-1").lower():
+                    if key in "q\x04":
+                        return
+                    if key == "r":
+                        source.press()
+                    elif key == "c":
+                        compact = not compact
+                    elif key == "t":
+                        light = not light
+                        style = restyle()
     except KeyboardInterrupt:
         pass
     finally:

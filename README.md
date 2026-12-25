@@ -48,9 +48,9 @@ The countdowns move every second, but the percentages come from the server:
 - every minute while Claude Code is being used on this computer
 - every 15 minutes otherwise
 - just after a limit resets
-- on `r`, at most once every 20 seconds
+- on `r`, right away, or within 5 seconds if the last check was just now
 - after an error, 1 minute later, then doubling up to 30 minutes, or longer if
-  the server says so
+  the server says so; `r` skips this wait, unless it was the server's request
 
 All running copies share one reading, kept in `~/.cache/claudusag`. The
 intervals are constants at the top of `claudusag.py`.
