@@ -99,6 +99,15 @@ class Limits(unittest.TestCase):
         self.assertEqual(Server.hits, 1)
         self.assertAlmostEqual(again.due - time.time(), 500, delta=5)
 
+    def test_slow_down_without_a_time_waits_for_the_pace(self):
+        Server.code, Server.headers_out = 429, {"Retry-After": "0"}
+        source = app.Source()
+        self.ask(source)
+        self.assertAlmostEqual(source.due - time.time(), app.SERVER_PACE, delta=5)
+        self.later(source, 60)
+        self.ask(source, manual=True)
+        self.assertEqual(Server.hits, 1)
+
     def test_errors_back_off_and_keep_last_reading(self):
         source = app.Source()
         self.ask(source)

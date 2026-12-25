@@ -30,7 +30,10 @@ from pathlib import Path
 URL = "https://api.anthropic.com/api/oauth/usage"
 
 # --- How often the server is asked (seconds) --------------------------------
-ACTIVE_EVERY = 60  # Claude Code has written to a transcript since the last check
+# The server accepts one request every 120 s (measured in December 2026, it isn't
+# documented) and doesn't say how long to wait when it refuses. 10 s are margin.
+SERVER_PACE = 130
+ACTIVE_EVERY = SERVER_PACE  # Claude Code has written to a transcript since the last check
 IDLE_EVERY = 900  # nothing happened here (usage elsewhere can still move it)
 MANUAL_GAP = 5  # r pressed sooner than this waits for it
 AFTER_RESET = 5  # a window rolled over: check shortly after
@@ -316,7 +319,8 @@ class Source:
                 state.pop(key, None)
         except Problem as problem:
             fails = state.get("fails", 0)
-            wait = min(BACKOFF_FIRST * 2 ** min(fails, 10), BACKOFF_MAX)
+            first = SERVER_PACE if problem.slow_down else BACKOFF_FIRST
+            wait = min(first * 2 ** min(fails, 10), BACKOFF_MAX)
             retry_at = time.time() + max(wait, problem.retry_after)
             state.update(error=str(problem), fails=fails + 1, retry_at=retry_at)
             if problem.slow_down:
