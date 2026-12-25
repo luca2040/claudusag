@@ -3,12 +3,16 @@
 A small live terminal indicator of your Claude Code usage limits: the 5-hour
 session and the week, as percentage bars.
 
+<p align="center">
+  <img src="media/demo.png"/>
+</p>
+
 ## Install
 
 On Linux or macOS, with Python 3.9+ and a Claude Code sign-in with a
 subscription:
 
-    gh repo clone luca2040/claudusag
+    git clone https://github.com/luca2040/claudusag.git
     cd claudusag
     ./install.sh
 
